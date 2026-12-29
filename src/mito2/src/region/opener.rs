@@ -31,6 +31,7 @@ use futures::StreamExt;
 use futures::future::BoxFuture;
 use log_store::kafka::log_store::KafkaLogStore;
 use log_store::noop::log_store::NoopLogStore;
+use log_store::object_store_wal::ObjectStoreLogStore;
 use log_store::raft_engine::log_store::RaftEngineLogStore;
 use mito_codec::key_values::decoded_columns;
 use object_store::ObjectStore;
@@ -760,6 +761,20 @@ impl RegionOpener {
     }
 }
 
+fn log_store_provider_name<S: LogStore>() -> &'static str {
+    if TypeId::of::<RaftEngineLogStore>() == TypeId::of::<S>() {
+        "`raft_engine`"
+    } else if TypeId::of::<KafkaLogStore>() == TypeId::of::<S>() {
+        "`kafka`"
+    } else if TypeId::of::<ObjectStoreLogStore>() == TypeId::of::<S>() {
+        "`object_store`"
+    } else if TypeId::of::<NoopLogStore>() == TypeId::of::<S>() {
+        "`noop`"
+    } else {
+        std::any::type_name::<S>()
+    }
+}
+
 pub(crate) fn provider_from_wal_options<S: LogStore>(
     region_id: RegionId,
     wal_options: &WalOptions,
@@ -770,7 +785,7 @@ pub(crate) fn provider_from_wal_options<S: LogStore>(
                 TypeId::of::<RaftEngineLogStore>() == TypeId::of::<S>()
                     || TypeId::of::<NoopLogStore>() == TypeId::of::<S>(),
                 error::IncompatibleWalProviderChangeSnafu {
-                    global: "`kafka`",
+                    global: log_store_provider_name::<S>(),
                     region: "`raft_engine`",
                 }
             );
@@ -781,7 +796,7 @@ pub(crate) fn provider_from_wal_options<S: LogStore>(
                 TypeId::of::<KafkaLogStore>() == TypeId::of::<S>()
                     || TypeId::of::<NoopLogStore>() == TypeId::of::<S>(),
                 error::IncompatibleWalProviderChangeSnafu {
-                    global: "`raft_engine`",
+                    global: log_store_provider_name::<S>(),
                     region: "`kafka`",
                 }
             );
@@ -1705,6 +1720,7 @@ mod tests {
     use datatypes::types::json_type::{JsonNativeType, JsonObjectType};
     use log_store::kafka::log_store::KafkaLogStore;
     use log_store::noop::log_store::NoopLogStore;
+    use log_store::object_store_wal::ObjectStoreLogStore;
     use log_store::raft_engine::log_store::RaftEngineLogStore;
     use object_store::ObjectStore;
     use object_store::services::{Fs, Memory, S3};
@@ -1777,6 +1793,53 @@ mod tests {
         assert!(matches!(
             err,
             error::Error::IncompatibleWalProviderChange { .. }
+        ));
+
+        let err =
+            provider_from_wal_options::<ObjectStoreLogStore>(region_id, &WalOptions::RaftEngine)
+                .unwrap_err();
+        assert!(matches!(
+            err,
+            error::Error::IncompatibleWalProviderChange {
+                global,
+                region,
+            } if global == "`object_store`" && region == "`raft_engine`"
+        ));
+
+        let err = provider_from_wal_options::<ObjectStoreLogStore>(
+            region_id,
+            &WalOptions::Kafka(KafkaWalOptions::new("wal".to_string())),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            error::Error::IncompatibleWalProviderChange {
+                global,
+                region,
+            } if global == "`object_store`" && region == "`kafka`"
+        ));
+
+        let err = provider_from_wal_options::<KafkaLogStore>(region_id, &WalOptions::RaftEngine)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            error::Error::IncompatibleWalProviderChange {
+                global,
+                region,
+            } if global == "`kafka`" && region == "`raft_engine`"
+        ));
+
+        let err = provider_from_wal_options::<RaftEngineLogStore>(
+            region_id,
+            &WalOptions::Kafka(KafkaWalOptions::new("wal".to_string())),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            error::Error::IncompatibleWalProviderChange {
+                global,
+                region,
+            } if global == "`raft_engine`" && region == "`kafka`"
         ));
     }
 
