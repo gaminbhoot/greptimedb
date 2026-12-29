@@ -62,14 +62,14 @@ impl TableIdReader {
         self.batch_size
     }
 
-    /// Admits one chunk before polling the read, including on retries.
-    pub async fn read_chunk<T>(&self, read: impl Future<Output = T>) -> T {
+    /// Acquires a permit before invoking the callback, even if it spawns the read.
+    pub async fn read_chunk<Fut: Future>(&self, read: impl FnOnce() -> Fut) -> Fut::Output {
         let wait = self.timings.as_ref().map(|(wait, _)| wait.start_timer());
         // Only this type owns the semaphore and it is never closed.
         let _permit = self.slots.acquire().await;
         drop(wait);
         let _timer = self.timings.as_ref().map(|(_, read)| read.start_timer());
-        read.await
+        read().await
     }
 
     /// Resolves IDs in input order. The callback can offload independent chunks
@@ -87,12 +87,13 @@ impl TableIdReader {
             return Ok(Vec::new());
         }
         if names.len() <= self.batch_size {
-            return self.read_chunk(lookup(names, false)).await;
+            return self.read_chunk(|| lookup(names, false)).await;
         }
         let mut reads = stream::iter((0..names.len()).step_by(self.batch_size))
             .map(|start| {
                 let end = start.saturating_add(self.batch_size).min(names.len());
-                self.read_chunk(lookup(&names[start..end], self.concurrency > 1))
+                let lookup = &lookup;
+                self.read_chunk(move || lookup(&names[start..end], self.concurrency > 1))
             })
             .buffered(self.concurrency);
         let mut ids = Vec::with_capacity(names.len());
@@ -103,15 +104,15 @@ impl TableIdReader {
     }
 }
 
-/// Routes and tag layouts shared only within one collection window.
+/// Routes and column layouts shared only within one collection window.
 #[derive(Default)]
 pub struct LogicalTablePlans(RwLock<AHashMap<TableId, Arc<LogicalTablePlan>>>);
 
-/// Routing and the first validated tag layout for one exact catalog snapshot.
+/// Routing and the first matching column layout for one exact catalog snapshot.
 pub struct LogicalTablePlan {
     snapshot: Weak<TableInfo>,
     physical_table_id: OnceCell<Option<TableId>>,
-    tags: OnceLock<Vec<Bytes>>,
+    columns: OnceLock<Vec<Bytes>>,
 }
 
 impl LogicalTablePlans {
@@ -132,7 +133,7 @@ impl LogicalTablePlans {
         let plan = Arc::new(LogicalTablePlan {
             snapshot: Arc::downgrade(info),
             physical_table_id: OnceCell::new(),
-            tags: OnceLock::new(),
+            columns: OnceLock::new(),
         });
         plans.insert(id, plan.clone());
         plan
@@ -154,35 +155,39 @@ impl LogicalTablePlan {
             .copied()
     }
 
-    /// Checks a borrowed layout without allocating for repeated or missing tags.
-    pub fn covers_tags<'a>(
+    /// Checks whether every name exists in this exact schema snapshot.
+    /// Fields and the time index also match. Callers using these names as tags
+    /// must rule out collisions with non-tag columns separately.
+    pub fn covers_columns<'a>(
         &self,
         info: &TableInfoRef,
-        tags: impl Iterator<Item = &'a [u8]> + Clone,
+        names: impl Iterator<Item = &'a [u8]> + Clone,
     ) -> bool {
         if self.snapshot.as_ptr() != Arc::as_ptr(info) {
             return false;
         }
         if self
-            .tags
+            .columns
             .get()
-            .is_some_and(|cached| cached.iter().map(Bytes::as_ref).eq(tags.clone()))
+            .is_some_and(|cached| cached.iter().map(Bytes::as_ref).eq(names.clone()))
         {
             return true;
         }
-        if !tags.clone().all(|tag| {
-            std::str::from_utf8(tag).is_ok_and(|name| info.meta.schema.contains_column(name))
+        if !names.clone().all(|name| {
+            std::str::from_utf8(name).is_ok_and(|name| info.meta.schema.contains_column(name))
         }) {
             return false;
         }
-        self.tags
-            .get_or_init(|| tags.map(Bytes::copy_from_slice).collect());
+        self.columns
+            .get_or_init(|| names.map(Bytes::copy_from_slice).collect());
         true
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, Schema};
     use table::test_util::table_info::test_table_info;
@@ -194,7 +199,9 @@ mod tests {
         let reader = TableIdReader::new(2, 2);
         let other = reader.clone();
         let held = reader.slots.acquire_many(2).await.unwrap();
+        let calls = Cell::new(0);
         let lookup = |keys: &[u32], parallel: bool| {
+            calls.set(calls.get() + 1);
             assert!(parallel);
             let ids = keys
                 .iter()
@@ -208,16 +215,38 @@ mod tests {
             }
         };
         let mut wide = Box::pin(reader.read(&[1, 0, 3, 4, 5], lookup));
-        let mut cold = Box::pin(other.read_chunk(std::future::ready(1)));
+        let mut single = Box::pin(other.read(&[6], |keys, parallel| {
+            assert!(!parallel);
+            calls.set(calls.get() + 1);
+            std::future::ready(Ok::<_, ()>(vec![Some(keys[0])]))
+        }));
         assert!(futures::poll!(&mut wide).is_pending());
-        assert!(futures::poll!(&mut cold).is_pending());
+        assert!(futures::poll!(&mut single).is_pending());
+        assert_eq!(calls.get(), 0);
         drop(held);
-        assert_eq!(
-            wide.await.unwrap(),
-            [Some(1), None, Some(3), Some(4), Some(5)]
-        );
-        assert_eq!(cold.await, 1);
+        let (wide, single) = tokio::join!(wide, single);
+        assert_eq!(wide.unwrap(), [Some(1), None, Some(3), Some(4), Some(5)]);
+        assert_eq!(single.unwrap(), [Some(6)]);
+        assert_eq!(calls.get(), 4);
         assert_eq!(reader.slots.available_permits(), 2);
+    }
+
+    #[test]
+    fn test_column_coverage_includes_non_tag_columns() {
+        let schema = Schema::new(vec![ColumnSchema::new(
+            "greptime_value",
+            ConcreteDataType::float64_datatype(),
+            true,
+        )]);
+        let info = Arc::new(test_table_info(
+            1,
+            "cpu",
+            "public",
+            "greptime",
+            Arc::new(schema),
+        ));
+        let plan = LogicalTablePlans::default().plan(&info);
+        assert!(plan.covers_columns(&info, [b"greptime_value".as_slice()].into_iter()));
     }
 
     #[tokio::test]
@@ -237,9 +266,9 @@ mod tests {
         ));
         let tags = [b"host".as_slice()];
         let plan = plans.plan(&info);
-        assert!(plan.covers_tags(&info, tags.into_iter()));
+        assert!(plan.covers_columns(&info, tags.into_iter()));
         assert!(Arc::ptr_eq(&plan, &plans.plan(&info)));
-        assert!(!plan.covers_tags(&info, [b"zone".as_slice()].into_iter()));
+        assert!(!plan.covers_columns(&info, [b"zone".as_slice()].into_iter()));
         assert_eq!(plan.physical_table_id(|| async { Err(()) }).await, Err(()));
         assert_eq!(
             plan.physical_table_id(|| async { Ok::<_, ()>(Some(42)) })
@@ -247,9 +276,9 @@ mod tests {
             Ok(Some(42))
         );
         let changed = Arc::new((*info).clone());
-        assert!(!plan.covers_tags(&changed, tags.into_iter()));
+        assert!(!plan.covers_columns(&changed, tags.into_iter()));
         let refreshed = plans.plan(&changed);
-        assert!(refreshed.tags.get().is_none());
+        assert!(refreshed.columns.get().is_none());
         assert!(refreshed.physical_table_id.get().is_none());
         assert!(!Arc::ptr_eq(
             &plan,
